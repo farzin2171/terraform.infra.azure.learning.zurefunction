@@ -1,0 +1,1 @@
+# terraform.infra.azure.learning.zurefunction
