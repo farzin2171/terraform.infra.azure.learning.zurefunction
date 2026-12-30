@@ -1,0 +1,127 @@
+# =============================================================================
+# cd.yaml - Continuous Delivery: run `terraform apply` when code reaches master
+# =============================================================================
+# WHAT IT DOES
+#   Every time a commit lands on `master` (normally by merging a pull request)
+#   AND it touched the Terraform code or this workflow, GitHub runs ONE job that
+#   initialises Terraform against the remote state in Azure Storage and applies.
+#
+# FULL SETUP GUIDE (service principal, state storage, GitHub variables/secrets,
+# branch protection, troubleshooting): docs/cd-pipeline.md
+#
+# REFERENCES
+#   Workflow syntax : https://docs.github.com/actions/writing-workflows/workflow-syntax-for-github-actions
+#   Events (push)   : https://docs.github.com/actions/writing-workflows/choosing-when-your-workflow-runs/events-that-trigger-workflows#push
+#   setup-terraform : https://github.com/hashicorp/setup-terraform
+#   Terraform + GHA : https://developer.hashicorp.com/terraform/tutorials/automation/github-actions
+# =============================================================================
+
+name: cd
+
+# TRIGGER ---------------------------------------------------------------------
+# `push` to master = what happens when a pull request is merged.
+# `paths` = skip the run if the merge changed neither Terraform nor workflows
+# (for example a README-only change).
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'src/terraform/**'
+      - '.github/workflows/**'
+
+# PERMISSIONS -----------------------------------------------------------------
+# Least privilege for the automatic GITHUB_TOKEN: it only needs to read the repo.
+# Azure access uses the service principal below, not this token.
+# https://docs.github.com/actions/security-for-github-actions/security-guides/automatic-token-authentication
+permissions:
+  contents: read
+
+# CONCURRENCY -----------------------------------------------------------------
+# Never run two applies at once. A second run WAITS (cancel-in-progress: false)
+# instead of being cancelled, because killing a running `apply` can leave
+# infrastructure half-changed. (Terraform's state lock is a second safety net.)
+# https://docs.github.com/actions/writing-workflows/choosing-what-your-workflow-does/control-the-concurrency-of-workflows-and-jobs
+concurrency:
+  group: terraform-apply-master
+  cancel-in-progress: false
+
+# Values shared by the steps below. Change them here to target another environment.
+env:
+  TERRAFORM_WORKING_DIRECTORY: "src/terraform"
+  APPLICATION_NAME: "aztf"
+  ENVIRONMENT_NAME: "dev"
+  TERRAFORM_VERSION: "1.17.1" # must satisfy `required_version` in versions.tf (>= 1.9.0)
+
+jobs:
+  terraform:
+    name: Terraform apply
+    runs-on: ubuntu-latest
+    timeout-minutes: 30 # safety net against a hung run
+
+    steps:
+      # 1. Download the repository code onto the runner.
+      # https://github.com/actions/checkout
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 2. Install the Terraform CLI. `terraform_wrapper: false` gives plain
+      #    terraform output (the wrapper adds extra text that can confuse scripts).
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      # 3. Turn on the remote state backend, only in CI.
+      #    versions.tf currently has the backend block commented out so you can
+      #    learn locally with a local state file. CI must NOT use local state:
+      #    runners are thrown away after each run, so the state would be lost and
+      #    the next run would try to create everything again.
+      #    A second `terraform {}` block in another file is allowed; Terraform
+      #    merges them. The values are supplied later by -backend-config.
+      #    (If you un-comment the backend block in versions.tf, delete this step.)
+      #    https://developer.hashicorp.com/terraform/language/backend/azurerm
+      - name: Enable remote state backend
+        working-directory: ${{ env.TERRAFORM_WORKING_DIRECTORY }}
+        run: |
+          cat > backend.tf <<'EOF'
+          terraform {
+            backend "azurerm" {}
+          }
+          EOF
+
+      # 4. Initialise and apply.
+      #    ARM_* variables: how the azurerm provider and backend log in to Azure
+      #    (service principal + client secret).
+      #    https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/guides/service_principal_client_secret
+      #    TF_VAR_* variables: Terraform turns TF_VAR_<name> into the input
+      #    variable <name>, so they replace terraform.tfvars values / defaults.
+      #    -input=false : never wait for a prompt (nobody is there to answer).
+      #    -auto-approve: apply without asking. Safe here ONLY because master is
+      #                   protected: changes were reviewed in a pull request.
+      - name: Terraform init and apply
+        working-directory: ${{ env.TERRAFORM_WORKING_DIRECTORY }}
+        env:
+          ARM_SUBSCRIPTION_ID: ${{ vars.ARM_SUBSCRIPTION_ID }}
+          ARM_TENANT_ID: ${{ vars.ARM_TENANT_ID }}
+          ARM_CLIENT_ID: ${{ vars.ARM_CLIENT_ID }}
+          ARM_CLIENT_SECRET: ${{ secrets.ARM_CLIENT_SECRET }}
+          # versions.tf passes var.subscription_id to the provider explicitly,
+          # which wins over ARM_SUBSCRIPTION_ID, so set the variable too.
+          TF_VAR_subscription_id: ${{ vars.ARM_SUBSCRIPTION_ID }}
+          TF_VAR_application_name: ${{ env.APPLICATION_NAME }}
+          TF_VAR_environment_name: ${{ env.ENVIRONMENT_NAME }}
+          BACKEND_RESOURCE_GROUP_NAME: ${{ vars.BACKEND_RESOURCE_GROUP_NAME }}
+          BACKEND_STORAGE_ACCOUNT_NAME: ${{ vars.BACKEND_STORAGE_ACCOUNT_NAME }}
+          BACKEND_STORAGE_CONTAINER_NAME: ${{ vars.BACKEND_STORAGE_CONTAINER_NAME }}
+          # Name of the state "file" (blob) inside the container: one per app+env.
+          TF_BACKEND_KEY: ${{ env.APPLICATION_NAME }}-${{ env.ENVIRONMENT_NAME }}
+        run: |
+          terraform init -input=false \
+            -backend-config="resource_group_name=$BACKEND_RESOURCE_GROUP_NAME" \
+            -backend-config="storage_account_name=$BACKEND_STORAGE_ACCOUNT_NAME" \
+            -backend-config="container_name=$BACKEND_STORAGE_CONTAINER_NAME" \
+            -backend-config="key=$TF_BACKEND_KEY"
+
+          terraform apply -input=false -auto-approve

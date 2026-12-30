@@ -1,0 +1,38 @@
+# =============================================================================
+# oidc-test.yaml - Manual check that GitHub -> Azure OIDC login works
+# =============================================================================
+# Run it from the Actions tab ("Run workflow"). It logs in to Azure with OIDC
+# (no client secret) and prints the identity it got.
+#
+# The federated credential on the Azure app registration must match the
+# subject of this run, e.g. for a run started from the master branch:
+#   repo:<owner>/<repo>:ref:refs/heads/master
+# =============================================================================
+
+name: oidc-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write # required so the job can request the OIDC token
+  contents: read
+
+jobs:
+  oidc-login:
+    name: Azure OIDC login test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Print something
+        run: |
+          echo "OIDC login to Azure succeeded!"
+          az account show --query "{subscription:name, tenant:tenantId, user:user.name}" -o table
